@@ -156,6 +156,9 @@ def find_auth_file():
     candidates = [
         os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
         os.path.join(local, "workbuddy-desktop.info"),
+        # macOS：与 Windows 同构，根目录在 ~/Library/Application Support
+        os.path.join(home, "Library", "Application Support",
+                     "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
         os.path.join(home, "Library", "Application Support", "workbuddy-desktop.info"),
         os.path.join(home, ".config", "workbuddy-desktop.info"),
         os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
@@ -163,6 +166,38 @@ def find_auth_file():
     for c in candidates:
         if os.path.exists(c):
             return c
+    return None
+
+
+def _mac_runtime():
+    """macOS：在常见位置找 WorkBuddy.app，按 Info.plist 定位真正的可执行文件。
+
+    Electron 应用的可执行文件名不固定（本机实测叫 Electron），
+    因此先读 CFBundleExecutable，读不到再兜底取 MacOS 目录下第一个可执行文件。
+    """
+    home = os.path.expanduser("~")
+    for root in ("/Applications", os.path.join(home, "Applications")):
+        for app in ("WorkBuddy.app", "CodeBuddy CN.app"):
+            macos_dir = os.path.join(root, app, "Contents", "MacOS")
+            if not os.path.isdir(macos_dir):
+                continue
+            exe = None
+            try:
+                import plistlib
+                with open(os.path.join(root, app, "Contents", "Info.plist"), "rb") as f:
+                    exe = plistlib.load(f).get("CFBundleExecutable")
+            except (OSError, ValueError):
+                exe = None
+            if exe and os.path.isfile(os.path.join(macos_dir, exe)):
+                return os.path.join(macos_dir, exe)
+            try:
+                names = sorted(os.listdir(macos_dir))
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(macos_dir, name)
+                if os.path.isfile(path) and os.access(path, os.X_OK):
+                    return path
     return None
 
 
@@ -182,6 +217,13 @@ def find_runtime():
     for path in candidates:
         if os.path.isfile(path):
             return os.path.abspath(path)
+    if sys.platform == "darwin":
+        found = _mac_runtime()
+        if found:
+            return found
+        raise SystemExit("未找到 WorkBuddy 客户端（/Applications 与 ~/Applications 下均无 WorkBuddy.app），"
+                         "请设置 WORKBUDDY_EXE 指向 app 内的可执行文件，"
+                         "例如 /Applications/WorkBuddy.app/Contents/MacOS/Electron")
     if sys.platform == "win32":
         found = _registry_runtime()
         if found:
