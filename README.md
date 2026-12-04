@@ -100,7 +100,8 @@ WorkBuddy「Buddy 加油站」的每日自动化：**签到领积分**、**派�
 
 **先选运行形式：**
 
-- **没装 Python？** 直接双击仓库里的 **`refresh_token.exe`**（用法与 `.py` 完全一致，把下面命令里的 `python refresh_token.py` 换成 `refresh_token.exe` 即可）。首次运行 Windows SmartScreen 可能拦截，点 **更多信息 → 仍要运行**。
+- **Windows 没装 Python？** 直接双击仓库里的 **`refresh_token.exe`**（用法与 `.py` 完全一致，把下面命令里的 `python refresh_token.py` 换成 `refresh_token.exe` 即可）。首次运行 Windows SmartScreen 可能拦截，点 **更多信息 → 仍要运行**。
+- **macOS？** 脚本已原生支持：自动探测 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` 下的凭据与 `/Applications/WorkBuddy.app` 里的客户端可执行文件（无需设置任何环境变量）。命令里用 `python3` 代替 `python`。
 - 装了 Python：继续往下按命令操作（脚本零第三方依赖，只需 Python 3.8+）。
 
 **方式 A：电脑上装了 gh CLI —— 自动写入，最省事**
@@ -170,7 +171,12 @@ python refresh_token.py
 | `WORKBUDDY_AUTH_FILE` | 覆盖凭据文件路径。用于非默认安装或凭据位置变动 |
 | `WORKBUDDY_EXE` | 覆盖客户端可执行文件路径。自动探测失败时使用 |
 
-凭据文件按 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` 探测；客户端按 `WORKBUDDY_EXE` → `%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe` → 常见盘根目录 → 注册表 `DisplayIcon` 的顺序探测。
+凭据文件与客户端的探测顺序：
+
+- **Windows**：凭据按 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` 探测；客户端按 `WORKBUDDY_EXE` → `%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe` → 常见盘根目录 → 注册表 `DisplayIcon` 的顺序探测。
+- **macOS**：凭据按 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` 探测；客户端按 `WORKBUDDY_EXE` → `/Applications/WorkBuddy.app`（读 Info.plist 定位可执行文件）→ `~/Applications` 下的同名 bundle 探测。
+
+两个平台探测失败时，都可以用 `WORKBUDDY_AUTH_FILE` / `WORKBUDDY_EXE` 覆盖。
 
 ### 解密助手的超时策略
 
