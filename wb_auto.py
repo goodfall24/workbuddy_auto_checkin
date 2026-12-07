@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推飞书。
+"""wb_auto.py —— 云端 runner 执行的每日自动化：多账号签到 + 派猫猫旅行，结果推飞书。
 
 设计要点：
   1. 一次运行把签到与派猫都做掉；
   2. 先领已到家的旅行积分，再判断能否派新一趟；今日名额已用则不派；
   3. 签到与猫猫状态分开汇报；
-  4. 猫猫失败不污染签到结论 —— 签到成功即整体成功。
+  4. 猫猫失败不污染签到结论 —— 签到成功即该账号成功；
+  5. 多账号支持：WB_ACCESS_TOKEN 每行一个账号，格式「用户名_access_token:token」，
+     逐账号串行执行（账号间隔 3 秒），失败互相隔离；
+     整体成败 = 所有账号签到全部达成。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 """
@@ -122,6 +125,43 @@ def unwrap(body):
     if isinstance(body, dict) and isinstance(body.get("data"), dict):
         return body["data"]
     return body if isinstance(body, dict) else {}
+
+
+# ---------------------------------------------------------------- 多账号
+
+def load_accounts(raw):
+    """解析多账号 Secret：每行一个账号，格式「用户名_access_token:token」。
+
+    防折行策略（软换行无影响，硬换行自动愈合）：
+      - 含冒号的行开新账号；
+      - 不含冒号的行视为**上一账号 token 的续行**，直接拼接 —— 长 token 被
+        编辑器/终端硬折成多行物理行时自动还原；
+      - 所有行都不含冒号（单账号旧格式）→ 全部行拼成一个 token，即「账号1」。
+
+    因此多账号场景每个账号都必须带「用户名_access_token:」前缀，不能混用纯 token 行。
+    返回 [(用户名, token), ...]；空行与纯空白行忽略。
+    """
+    accounts = []  # [[用户名, token], ...]
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if ":" in line:
+            label, token = line.split(":", 1)
+            label, token = label.strip(), token.strip()
+            if label.lower().endswith("_access_token"):
+                name = label[: -len("_access_token")].strip()
+            else:
+                name = label
+            if not name:
+                name = "账号%d" % (len(accounts) + 1)
+            accounts.append([name, token])
+        elif accounts:
+            # 续行：拼到上一账号的 token 尾部（首次续行时 token 可能为空串）
+            accounts[-1][1] = (accounts[-1][1] or "") + line
+        else:
+            accounts.append(["账号1", line])
+    return [(name, token) for name, token in accounts if token]
 
 
 # ---------------------------------------------------------------- 签到
@@ -294,8 +334,10 @@ def run_buddy(headers, endpoint):
 
 # ---------------------------------------------------------------- 飞书
 
-def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
-    """推送到飞书自定义机器人。返回 (ok, reason)。
+def push_feishu(webhook, title, sections, overall_ok):
+    """推送多账号聚合卡片到飞书自定义机器人。返回 (ok, reason)。
+
+    sections: [(用户名, 签到行, 猫猫行), ...] —— 每个账号一段，按用户名分隔。
 
     重试策略与业务请求、WPS 版保持一致：
       - 网络异常 / HTTP 5xx → 自动重试（最多 MAX_RETRY 次，退避），瞬时故障自愈
@@ -304,15 +346,13 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
     兜底：脚本幂等，当天 cron 有多个时段时，下一次运行会自动再推一遍当天结果。
     """
     color = "green" if overall_ok else "red"
-    lines = [
-        "**%s**" % title,
-        "",
-        "**签到**",
-        checkin_line,
-        "",
-        "**猫猫旅行**",
-        buddy_line,
-    ]
+    lines = ["**%s**" % title, ""]
+    for i, (name, checkin_line, buddy_line) in enumerate(sections):
+        if i:
+            lines.append("")
+        lines.append("**%s**" % name)
+        lines.append(checkin_line)
+        lines.append(buddy_line)
     payload = {
         "msg_type": "interactive",
         "card": {
@@ -359,17 +399,11 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
 
 # ---------------------------------------------------------------- 主流程
 
-def main():
-    token = os.environ.get("WB_ACCESS_TOKEN")
-    webhook = os.environ.get("FEISHU_WEBHOOK")
-    endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+ACCOUNT_GAP_SECONDS = 3  # 账号间执行间隔，降低风控风险
 
-    if not token:
-        log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
-        return 2
-    if not webhook:
-        log("缺少环境变量 FEISHU_WEBHOOK")
 
+def run_account(name, token, endpoint):
+    """跑单个账号的签到 + 猫猫。任何异常都被拦下，返回该账号的汇总 dict。"""
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer %s" % token,
@@ -377,31 +411,62 @@ def main():
         "User-Agent": "WorkBuddy",
     }
 
-    log("=== 1/2 签到 ===")
-    checkin_ok, checkin = run_checkin(headers, endpoint)
+    log("--- 1/2 签到 ---")
+    try:
+        checkin_ok, checkin = run_checkin(headers, endpoint)
+    except Exception as e:
+        checkin_ok, checkin = False, {"result": "ERROR",
+                                      "report": "签到模块异常（%s: %s）" % (type(e).__name__, e)}
     log("  结论：%s" % checkin["report"])
 
-    # 猫猫独立 try：任何异常都不影响签到结论
-    log("=== 2/2 猫猫旅行 ===")
+    log("--- 2/2 猫猫旅行 ---")
     try:
         buddy = run_buddy(headers, endpoint)
     except Exception as e:
         buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
     log("  结论：%s" % buddy.get("report", ""))
 
-    # 整体成败只看签到：签到成功即成功
-    overall_ok = checkin_ok
-    checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
-    buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
+    return {
+        "username": name,
+        "checkin_line": ("✅ " if checkin_ok else "❌ ") + checkin["report"],
+        "buddy_line": ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论",
+        "checkin": {"ok": checkin_ok, **checkin},
+        "buddy": {k: v for k, v in buddy.items() if k != "notes"},
+    }
+
+
+def main():
+    webhook = os.environ.get("FEISHU_WEBHOOK")
+    endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+
+    accounts = load_accounts(os.environ.get("WB_ACCESS_TOKEN"))
+    if not accounts:
+        log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
+        return 2
+    if not webhook:
+        log("缺少环境变量 FEISHU_WEBHOOK")
+    log("共 %d 个账号：%s" % (len(accounts), "、".join(n for n, _ in accounts)))
+
+    results = []
+    for idx, (name, token) in enumerate(accounts):
+        if idx:
+            time.sleep(ACCOUNT_GAP_SECONDS)
+        log("=== 账号「%s」（%d/%d）===" % (name, idx + 1, len(accounts)))
+        results.append(run_account(name, token, endpoint))
+
+    # 整体成败只看签到：所有账号签到全部达成才算成功
+    overall_ok = all(r["checkin"]["ok"] for r in results)
 
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
     push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
     if webhook:
-        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+        push_ok, push_reason = push_feishu(
+            webhook, "每日自动化",
+            [(r["username"], r["checkin_line"], r["buddy_line"]) for r in results],
+            overall_ok)
 
     result = {
-        "checkin": {"ok": checkin_ok, **checkin},
-        "buddy": {k: v for k, v in buddy.items() if k != "notes"},
+        "accounts": results,
         "push": {"ok": push_ok, "reason": push_reason},
         "overall_ok": overall_ok,
     }
@@ -414,11 +479,13 @@ def main():
             push_line = ("✅ 已推送到飞书" if push_ok
                          else "❌ 推送失败：%s" % push_reason)
             with open(result_file, "w", encoding="utf-8") as f:
-                f.write("| 项目 | 结论 |\n| --- | --- |\n")
-                f.write("| 签到 | %s |\n" % checkin_line)
-                f.write("| 猫猫旅行 | %s |\n" % buddy_line)
-                f.write("| 飞书推送 | %s |\n" % push_line)
-                f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
+                f.write("| 账号 | 签到 | 猫猫旅行 |\n| --- | --- | --- |\n")
+                for r in results:
+                    f.write("| %s | %s | %s |\n"
+                            % (r["username"], r["checkin_line"], r["buddy_line"]))
+                f.write("| 飞书推送 | %s |  |\n" % push_line)
+                f.write("| 整体 | %s |  |\n"
+                        % ("成功（全部账号签到已达成）" if overall_ok else "失败（存在账号签到未达成）"))
         except OSError as e:
             log("结果文件写入失败：%s" % e)
 

@@ -144,6 +144,22 @@ python refresh_token.py
 > 方式 A 已经自动写入 `WB_ACCESS_TOKEN` 的，这里只需要再填 `FEISHU_WEBHOOK` 一条。
 > 填完这个页面应该能看到两条记录（如上面截图所示）。
 
+#### 多账号（可选）
+
+`WB_ACCESS_TOKEN` 支持每行一个账号，行内格式 `用户名_access_token:token`：
+
+```
+cc_access_token:eyJhbGciOi...
+dd_access_token:eyJhbGciOi...
+```
+
+- 用户名只用于在飞书卡片、运行日志和 step summary 里区分账号，可任意取名（不要带冒号）；
+- 每个账号的 token 需要在**各自登录了 WorkBuddy 客户端**的机器上跑一次 `refresh_token.py` 导出，逐行粘进 Secret；
+- **不怕折行**：GitHub Secret 输入框的自动换行是软换行（不插入换行符），无影响；即使 token 意外被硬折成多行，解析器也会把「无冒号的行」自动拼回上一账号的 token 尾部；
+- 多账号逐个串行执行（账号间隔 3 秒），单个账号失败不影响其他账号；**任一账号签到未达成，整体即判失败**。多账号时每行都必须带 `用户名_access_token:` 前缀（不能混用纯 token 行）；
+- token 过期（约 28 天）时重跑对应账号的导出，回 GitHub 只更新那一行；
+- 单账号也可以只放一行纯 token（不带前缀），自动显示为「账号1」，与旧格式完全兼容。
+
 ### 第 6 步：手动跑一次验证
 
 1. 打开你的仓库 → 点上方 **Actions** 页签
@@ -159,7 +175,7 @@ python refresh_token.py
 
 | 变量 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `WB_ACCESS_TOKEN` | 是 | — | 访问令牌。缺失则直接退出（exit 2） |
+| `WB_ACCESS_TOKEN` | 是 | — | 访问令牌。多账号时每行一个，格式「用户名_access_token:token」（见第 5 步）。缺失则直接退出（exit 2） |
 | `FEISHU_WEBHOOK` | 建议 | — | 飞书自定义机器人地址。缺失则不推送，仅打印日志 |
 | `WB_ENDPOINT` | 否 | `https://copilot.tencent.com` | 接口地址 |
 | `WB_RESULT_FILE` | 否 | — | 写入 Markdown 汇总表，供 Actions 的 step summary 使用 |
@@ -213,8 +229,8 @@ python refresh_token.py
 
 | 码 | 含义 |
 | --- | --- |
-| `0` | 签到成功 |
-| `1` | 签到未达成（猫猫失败不在此列） |
+| `0` | 全部账号签到成功 |
+| `1` | 存在账号签到未达成（猫猫失败不在此列） |
 | `2` | 缺少 `WB_ACCESS_TOKEN` |
 
 workflow 中脚本以 `exit 0` 收尾，只对未完成项发 `::warning::`，因此一次运行显示绿色不代表签到一定成功——**以日志、step summary 与飞书卡片为准**。
